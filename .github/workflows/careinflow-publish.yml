@@ -28,6 +28,10 @@ on:
         description: 'Publish this post ID now, whatever its date (e.g. M01-W01-CAROUSEL-01)'
         type: string
         default: ''
+      check_id:
+        description: 'Let Instagram prepare this post ID, then stop: nothing is published (e.g. CF-101)'
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -56,6 +60,7 @@ jobs:
           INSTAGRAM_TOKEN: ${{ secrets.INSTAGRAM_TOKEN }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
           FORCE_ID: ${{ inputs.force_id }}
+          CHECK_ID: ${{ inputs.check_id }}
           WAIT_MAX_MIN: ${{ github.event_name == 'workflow_dispatch' && inputs.wait_minutes || '330' }}
         run: node careinflow/publish.mjs
 

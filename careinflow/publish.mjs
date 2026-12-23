@@ -6,10 +6,13 @@
  * careinflow/queue/<ID>/post.json  { id, kind, publishAt (UTC ISO), caption, alt, images[], comment? }
  *                                  comment: posted as the first comment once the post is live (pinned by hand)
  * careinflow/queue/<ID>/01.jpg …   the slides; served to Instagram from raw.githubusercontent.com
+ *                                  a slide may be a film (01.mp4). `stills` in post.json names pictures of the
+ *                                  same slides: they go out instead after two failed tries (`tries`).
  * careinflow/published/<ID>.json   written after a successful publish; the queue folder is then removed
  *
  * Env: INSTAGRAM_TOKEN (Actions secret), DRY_RUN ("true" = check token and list only),
- *      FORCE_ID (publish this one post now, whatever its date).
+ *      FORCE_ID (publish this one post now, whatever its date),
+ *      CHECK_ID (let Instagram prepare this one post and stop there: nothing is published).
  * The token is only ever sent in request bodies, never in a URL or a log line.
  *
  * Never twice: a run that waited in the concurrency queue may start from an old
@@ -27,6 +30,7 @@ const GRAPH = 'https://graph.facebook.com/v20.0';
 const TOKEN = process.env.INSTAGRAM_TOKEN;
 const DRY = String(process.env.DRY_RUN ?? 'false') === 'true';
 const FORCE = (process.env.FORCE_ID ?? '').trim();
+const CHECK = (process.env.CHECK_ID ?? '').trim();
 const REPO = process.env.GITHUB_REPOSITORY ?? 'jaidevjethi/ig-test';
 const BRANCH = process.env.GITHUB_REF_NAME ?? 'main';
 const config = JSON.parse(readFileSync(join(ROOT, 'config.json'), 'utf8'));
@@ -52,16 +56,17 @@ async function graph(method, path, params = {}) {
   return json;
 }
 
-/** Wait until a media container has finished processing. */
-async function ready(containerId) {
-  for (let i = 0; i < 36; i++) {
-    const { status_code } = await graph('GET', containerId, { fields: 'status_code' });
+/** Wait until a media container has finished processing. Films take longer than pictures. */
+async function ready(containerId, minutes = 3) {
+  for (let i = 0; i < minutes * 12; i++) {
+    const { status_code, status } = await graph('GET', containerId, { fields: 'status_code,status' });
     if (status_code === 'FINISHED') return;
-    if (status_code === 'ERROR' || status_code === 'EXPIRED') throw new Error(`container ${containerId} ${status_code}`);
+    if (status_code === 'ERROR' || status_code === 'EXPIRED') throw new Error(`container ${containerId} ${status_code}: ${status ?? ''}`);
     await sleep(5000);
   }
-  throw new Error(`container ${containerId} not ready after 3 minutes`);
+  throw new Error(`container ${containerId} not ready after ${minutes} minutes`);
 }
+const isFilm = (f) => /\.mp4$/i.test(f);
 
 /** Create a container; if Instagram rejects alt_text, try once more without it. */
 async function container(params) {
@@ -79,32 +84,39 @@ async function container(params) {
 
 const raw = (id, file) => `https://raw.githubusercontent.com/${REPO}/${BRANCH}/careinflow/queue/${id}/${file}`;
 
-/** Raw GitHub URLs can lag a push by a few seconds; wait until each one serves the image. */
+/** Raw GitHub URLs can lag a push by a few seconds; wait until each one serves the file. GitHub calls a film "octet-stream". */
 async function servable(url) {
   for (let i = 0; i < 24; i++) {
     const r = await fetch(url, { method: 'HEAD' }).catch(() => null);
-    if (r && r.ok && (r.headers.get('content-type') ?? '').startsWith('image/')) return;
+    if (r && r.ok && (isFilm(url) ? /^(video\/|application\/octet-stream)/ : /^image\//).test(r.headers.get('content-type') ?? '')) return;
     await sleep(5000);
   }
-  throw new Error(`image not reachable after 2 minutes: ${url}`);
+  throw new Error(`file not reachable after 2 minutes: ${url}`);
 }
 
-async function publish(post) {
-  for (const f of post.images) await servable(raw(post.id, f));
+/** Everything up to the button: Instagram fetches the slides and puts the post together. Nobody sees it yet. */
+async function build(post) {
+  const files = post.tries >= 2 && post.stills?.length ? post.stills : post.images;
+  if (files !== post.images) log('  the films failed twice: using the pictures of the same slides');
+  for (const f of files) await servable(raw(post.id, f));
   let creationId;
   if (post.kind === 'carousel') {
     const children = [];
-    for (const f of post.images) {
-      const c = await container({ image_url: raw(post.id, f), is_carousel_item: 'true', alt_text: post.alt });
-      await ready(c);
-      children.push(c);
-      log(`  slide ${children.length}/${post.images.length} ready`);
+    for (const f of files) children.push(await container(isFilm(f) ? { media_type: 'VIDEO', video_url: raw(post.id, f), is_carousel_item: 'true' } : { image_url: raw(post.id, f), is_carousel_item: 'true', alt_text: post.alt }));
+    for (const [i, c] of children.entries()) {
+      await ready(c, isFilm(files[i]) ? 10 : 3);
+      log(`  slide ${i + 1}/${files.length} ready`);
     }
     creationId = await container({ media_type: 'CAROUSEL', children: children.join(','), caption: post.caption });
   } else {
-    creationId = await container({ image_url: raw(post.id, post.images[0]), caption: post.caption, alt_text: post.alt });
+    creationId = await container({ image_url: raw(post.id, files[0]), caption: post.caption, alt_text: post.alt });
   }
-  await ready(creationId);
+  await ready(creationId, 10);
+  return creationId;
+}
+
+async function publish(post) {
+  const creationId = await build(post);
   const { id: mediaId } = await graph('POST', `${IG}/media_publish`, { creation_id: creationId });
   const { permalink } = await graph('GET', mediaId, { fields: 'permalink' });
   return { mediaId, permalink };
@@ -167,6 +179,14 @@ async function main() {
     return queued.map((d) => JSON.parse(readFileSync(join(queueDir, d, 'post.json'), 'utf8'))).sort((a, b) => a.publishAt.localeCompare(b.publishAt));
   };
   let posts = load();
+  if (CHECK) {
+    const post = posts.find((p) => p.id === CHECK);
+    if (!post) throw new Error(`${CHECK} is not in the queue`);
+    const live = await alreadyLive(post);
+    log(`checking ${CHECK} with Instagram (${post.images.length} slides, caption ${post.caption.length} letters, comment ${post.comment?.length ?? 0})${live ? ': ALREADY LIVE' : ''}`);
+    await build(post);
+    return log(`  ✓ Instagram accepts ${CHECK}. Nothing was published.`);
+  }
   let now = Date.now();
   // GitHub starts scheduled runs late and irregularly; an early run waits for the exact minute.
   const next = posts.find((p) => !existsSync(join(doneDir, `${p.id}.json`)) && Date.parse(p.publishAt) > now);
@@ -221,6 +241,8 @@ async function main() {
       log(`  ✓ ${r.permalink}`);
     } catch (e) {
       failures++;
+      // counted in the queue, so that the next hourly run knows (the workflow commits this file)
+      writeFileSync(join(queueDir, post.id, 'post.json'), JSON.stringify({ ...post, tries: (post.tries ?? 0) + 1 }, null, 2) + '\n');
       log(`  ✗ ${post.id}: ${String(e.message).replaceAll(TOKEN, '<token>')}`);
     }
   }
