@@ -8,6 +8,9 @@
  * careinflow/queue/<ID>/01.jpg …   the slides; served to Instagram from raw.githubusercontent.com
  *                                  a slide may be a film (01.mp4). `stills` in post.json names pictures of the
  *                                  same slides: they go out instead after two failed tries (`tries`).
+ *                                  kind "film": one film of 9:16 on its own. Instagram makes it a Reel, shown in the feed as
+ *                                  well; `cover` names the picture for the grid, `stills` one picture of 4:5 as the fallback.
+ * careinflow/check/<ID>/           the same as a queue folder, but only ever read by CHECK_ID: for trying things out
  * careinflow/published/<ID>.json   written after a successful publish; the queue folder is then removed
  *
  * Env: INSTAGRAM_TOKEN (Actions secret), DRY_RUN ("true" = check token and list only),
@@ -82,7 +85,7 @@ async function container(params) {
   }
 }
 
-const raw = (id, file) => `https://raw.githubusercontent.com/${REPO}/${BRANCH}/careinflow/queue/${id}/${file}`;
+const raw = (post, file) => `https://raw.githubusercontent.com/${REPO}/${BRANCH}/careinflow/${post.dir ?? 'queue'}/${post.id}/${file}`;
 
 /** Raw GitHub URLs can lag a push by a few seconds; wait until each one serves the file. GitHub calls a film "octet-stream". */
 async function servable(url) {
@@ -98,18 +101,20 @@ async function servable(url) {
 async function build(post) {
   const files = post.tries >= 2 && post.stills?.length ? post.stills : post.images;
   if (files !== post.images) log('  the films failed twice: using the pictures of the same slides');
-  for (const f of files) await servable(raw(post.id, f));
+  for (const f of post.cover ? [...files, post.cover] : files) await servable(raw(post, f));
   let creationId;
   if (post.kind === 'carousel') {
     const children = [];
-    for (const f of files) children.push(await container(isFilm(f) ? { media_type: 'VIDEO', video_url: raw(post.id, f), is_carousel_item: 'true' } : { image_url: raw(post.id, f), is_carousel_item: 'true', alt_text: post.alt }));
+    for (const f of files) children.push(await container(isFilm(f) ? { media_type: 'VIDEO', video_url: raw(post, f), is_carousel_item: 'true' } : { image_url: raw(post, f), is_carousel_item: 'true', alt_text: post.alt }));
     for (const [i, c] of children.entries()) {
       await ready(c, isFilm(files[i]) ? 10 : 3);
       log(`  slide ${i + 1}/${files.length} ready`);
     }
     creationId = await container({ media_type: 'CAROUSEL', children: children.join(','), caption: post.caption });
+  } else if (post.kind === 'film' && isFilm(files[0])) {
+    creationId = await container({ media_type: 'REELS', video_url: raw(post, files[0]), ...(post.cover ? { cover_url: raw(post, post.cover) } : {}), share_to_feed: 'true', caption: post.caption });
   } else {
-    creationId = await container({ image_url: raw(post.id, files[0]), caption: post.caption, alt_text: post.alt });
+    creationId = await container({ image_url: raw(post, files[0]), caption: post.caption, alt_text: post.alt });
   }
   await ready(creationId, 10);
   return creationId;
@@ -180,7 +185,8 @@ async function main() {
   };
   let posts = load();
   if (CHECK) {
-    const post = posts.find((p) => p.id === CHECK);
+    const trial = join(ROOT, 'check', CHECK, 'post.json');
+    const post = posts.find((p) => p.id === CHECK) ?? (existsSync(trial) ? { ...JSON.parse(readFileSync(trial, 'utf8')), dir: 'check' } : null);
     if (!post) throw new Error(`${CHECK} is not in the queue`);
     const live = await alreadyLive(post);
     log(`checking ${CHECK} with Instagram (${post.images.length} slides, caption ${post.caption.length} letters, comment ${post.comment?.length ?? 0})${live ? ': ALREADY LIVE' : ''}`);
